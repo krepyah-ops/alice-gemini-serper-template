@@ -147,3 +147,39 @@ test("free provider fails closed without AI binding or quota, retains shared dai
  assert.equal(calls,50);
  const status=await(await g.call("/status")).json();assert.equal(status.day_count,50);assert.equal(status.reserved_usd,0);
 });
+
+test("persistent memory is explicit, private to paired identity, rejects secrets, can be cleared",async()=>{
+ const g=mockGuard(),e={...await paidEnv(g),ENABLE_CLOUDFLARE_AI:"true",AI:{async run(_,b){assert.ok(b.messages.some(m=>m.content.includes("люблю короткие ответы")));return {choices:[{message:{content:"Хорошо!"}}]};}}};
+ const ask=async(q,app="midi")=>(await(await worker.fetch(request(q,{},user,"/alice/"+secret,false,app),e)).json()).response.text;
+ assert.match(await ask("запомни люблю короткие ответы"),/Запомнила/);
+ assert.match(await ask("что ты помнишь"),/люблю короткие ответы/);
+ assert.match(await ask("что ты помнишь","max"),/привязанной/);
+ assert.match(await ask("запомни пароль 12345"),/Не сохраняю/);
+ assert.equal(await ask("ответь"),"Хорошо!");
+ assert.match(await ask("очисти память"),/очистила/);
+ assert.match(await ask("что ты помнишь"),/ничего/);
+ assert.equal((await(await g.call("/status")).json()).reserved_usd,0);
+});
+test("device query uses only GET and does not send private device details to AI",async()=>{
+ const g=mockGuard(),e={...await paidEnv(g),ENABLE_CLOUDFLARE_AI:"true",ENABLE_YANDEX_READ:"true",YANDEX_IOT_TOKEN:"mock"};
+ let calls=0;const w=createWorker(async(url,o)=>{
+  calls++;assert.equal(o.method,"GET");assert.equal(o.headers.Authorization,"Bearer mock");
+  if(url.endsWith("/user/info"))return Response.json({status:"ok",devices:[{id:"abc",name:"Настольная лампа"}]});
+  assert.ok(url.endsWith("/devices/abc"));return Response.json({status:"ok",id:"abc",name:"Настольная лампа",state:"online",capabilities:[{state:{instance:"on",value:true}}]});
+ });
+ const r=await(await w.fetch(request("состояние устройства Настольная лампа"),e)).json();
+ assert.match(r.response.text,/включено/);assert.equal(calls,2);
+ await w.fetch(request("состояние устройства Настольная лампа",{},user,"/alice/"+secret,false,"max"),e);assert.equal(calls,2);
+});
+test("free Wikipedia and weather use only public endpoints with attribution",async()=>{
+ const g=mockGuard(),e={...await paidEnv(g),ENABLE_CLOUDFLARE_AI:"true"};
+ const w=createWorker(async(url,o)=>{
+  assert.equal(o.method,"GET");assert.ok(!o.headers?.Authorization);
+  if(url.startsWith("https://ru.wikipedia.org/w/api.php"))return Response.json({query:{pages:[{title:"Марс",extract:"Марс — планета."}]}});
+  if(url.startsWith("https://geocoding-api.open-meteo.com/"))return Response.json({results:[{name:"Красноярск",latitude:56,longitude:92}]});
+  assert.ok(url.startsWith("https://api.open-meteo.com/"));return Response.json({current:{temperature_2m:-10,apparent_temperature:-15}});
+ });
+ const a=await(await w.fetch(request("найди в википедии Марс"),e)).json();assert.match(a.response.text,/Википедии.*Марс/);
+ const b=await(await w.fetch(request("погода Красноярск"),e)).json();assert.match(b.response.text,/-10.*Open-Meteo/);
+ assert.equal((await(await g.call("/status")).json()).day_count,2);
+});
