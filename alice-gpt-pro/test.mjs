@@ -180,6 +180,21 @@ test("free Wikipedia and weather use only public endpoints with attribution",asy
   assert.ok(url.startsWith("https://api.open-meteo.com/"));return Response.json({current:{temperature_2m:-10,apparent_temperature:-15}});
  });
  const a=await(await w.fetch(request("найди в википедии Марс"),e)).json();assert.match(a.response.text,/Википедии.*Марс/);
- const b=await(await w.fetch(request("погода Красноярск"),e)).json();assert.match(b.response.text,/-10.*Open-Meteo/);
+ const b=await(await w.fetch(request("погода Красноярск"),e)).json();assert.match(b.response.text,/Open-Meteo.*-10/);
  assert.equal((await(await g.call("/status")).json()).day_count,2);
+});
+
+test("unique lighthouse diagnostic and prefixed commands only on paired device",async()=>{
+ const g=mockGuard(),e={...await paidEnv(g),ENABLE_CLOUDFLARE_AI:"true"};
+ const w=createWorker(async(url,o)=>{
+  assert.match(url,/wikipedia/);
+  assert.equal(new URL(url).searchParams.get("gsrsearch"),"Марс");
+  return Response.json({query:{pages:[{title:"Марс",extract:"Планета Красная."}]}});
+ });
+ const ask=async(q,app="midi")=>(await(await w.fetch(request(q,{},user,"/alice/"+secret,false,app),e)).json()).response.text;
+ assert.match(await ask("маяк проверка"),/Маяк на связи.*Бесплатный режим/);
+ assert.match(await ask("маяк проверка","max"),/не привязана/);
+ assert.match(await ask("маяк запомни синий"),/Запомнила/);
+ assert.match(await ask("маяк что ты помнишь"),/синий/);
+ assert.match(await ask("маяк найди в википедии информацию про Марс"),/^По данным Википедии/);
 });
