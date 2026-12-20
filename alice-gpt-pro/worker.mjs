@@ -48,10 +48,79 @@ async function inventory(fetcher, env) {
 function privateJson(body,status=200) {
   return Response.json(body,{status,headers:{"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"}});
 }
+// Every actual API attempt reserves $0.001, including failed/timed-out requests.
+// At the verified standard Luna rates and the bounded payload this is conservative.
+// 50/day, 1000/month, calendar in Krasnoyarsk (UTC+7). No automatic retry.
+const MODEL="gpt-6-luna", MAX_REQUEST_BYTES=7000, MAX_OUTPUT=240;
+const DAILY_LIMIT=50, MONTHLY_LIMIT=1000, RESERVE_USD=0.001;
+const identifier=v=>typeof v==="string"&&v.length>0&&v.length<=128;
+function identity(session) {
+  const i={user:session?.user?.user_id,app:session?.application?.application_id,skill:session?.skill_id};
+  return Object.values(i).every(identifier)?i:null;
+}
+function sameIdentity(a,b) {return !!a&&!!b&&a.user===b.user&&a.app===b.app&&a.skill===b.skill;}
+function roll(s,now) {
+  const day=new Date(now+7*3600000).toISOString().slice(0,10), month=day.slice(0,7);
+  if(s.month!==month){s.month=month;s.monthCount=0;}
+  if(s.day!==day){s.day=day;s.dayCount=0;s.seen=[];}
+  return s;
+}
+function statusOf(s) {
+  return {paired:!!s.owner,day:s.day,month:s.month,day_count:s.dayCount,month_count:s.monthCount,
+    daily_limit:DAILY_LIMIT,monthly_limit:MONTHLY_LIMIT,reserved_usd:Number((s.monthCount*RESERVE_USD).toFixed(3))};
+}
+export class VoiceBudget {
+  constructor(ctx){this.storage=ctx.storage;}
+  async fetch(req) {
+    const op=new URL(req.url).pathname;
+    const b=req.method==="POST"?await req.json():{};
+    const now=Date.now();
+    return this.storage.transaction(async txn=>{
+      const s=roll(await txn.get("guard")||{},now);
+      const save=async report=>{await txn.put("guard",s);return privateJson(report);};
+      if(op==="/status")return privateJson(statusOf(s));
+      if(op==="/start-pair"&&req.method==="POST"){
+        const code=String(100000+crypto.getRandomValues(new Uint32Array(1))[0]%900000);
+        s.pending={code,expires:now+300000,attempts:0};
+        return save({code,expires_in_seconds:300});
+      }
+      if(op==="/pair"&&req.method==="POST"){
+        if(!b.identity||!Object.values(b.identity).every(identifier)||!s.pending||s.pending.expires<=now||s.pending.attempts>=5)return privateJson({ok:false});
+        if(b.code!==s.pending.code){s.pending.attempts++;return save({ok:false});}
+        s.owner=b.identity;delete s.pending;
+        return save({ok:true});
+      }
+      if(op==="/reserve"&&req.method==="POST"){
+        if(!sameIdentity(s.owner,b.identity))return privateJson({ok:false,reason:"unpaired"});
+        if(!identifier(b.session)||!Number.isInteger(b.message)||b.message<0||b.message>99999999)return privateJson({ok:false,reason:"invalid"});
+        const key=JSON.stringify([b.session,b.message]);
+        if(s.seen.includes(key))return privateJson({ok:false,reason:"duplicate"});
+        if(s.dayCount>=DAILY_LIMIT||s.monthCount>=MONTHLY_LIMIT)return privateJson({ok:false,reason:"limit"});
+        s.seen.push(key);s.dayCount++;s.monthCount++;
+        return save({ok:true});
+      }
+      return privateJson({error:"not_found"},404);
+    });
+  }
+}
+async function guard(env,path,data) {
+  if(!env.VOICE_BUDGET)throw Error("guard_unavailable");
+  const stub=env.VOICE_BUDGET.get(env.VOICE_BUDGET.idFromName("family-budget-v1"));
+  const r=await stub.fetch("https://guard.internal"+path,data===undefined?{method:"GET"}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
+  if(!r.ok)throw Error("guard_unavailable");
+  return r.json();
+}
 export function createWorker(fetcher=fetch) {
   return {async fetch(req,env) {
     const start=Date.now(), remaining=()=>3400-(Date.now()-start);
     const url=new URL(req.url);
+    if(url.pathname==="/admin/budget"||url.pathname==="/admin/pair"){
+      if(!env.ADMIN_TOKEN||env.ADMIN_TOKEN.length<32||req.headers.get("Authorization")!=="Bearer "+env.ADMIN_TOKEN)return privateJson({error:"unauthorized"},401);
+      const pair=url.pathname==="/admin/pair";
+      if(req.method!==(pair?"POST":"GET"))return privateJson({error:"method_not_allowed"},405);
+      try{return privateJson({...await guard(env,pair?"/start-pair":"/status",pair?{}:undefined),live:env.ENABLE_PAID_API==="true"});}
+      catch{return privateJson({error:"guard_unavailable"},503);}
+    }
     if(url.pathname==="/admin/inventory") {
       if(req.method!=="GET") return privateJson({error:"method_not_allowed"},405);
       if(!env.ADMIN_TOKEN || env.ADMIN_TOKEN.length<32 ||
@@ -71,11 +140,21 @@ export function createWorker(fetcher=fetch) {
     const user=b.session.user?.user_id;
     const authorized=typeof user==="string" && Boolean(env.ALLOWED_USER_ID) && user===env.ALLOWED_USER_ID;
     const live=env.ENABLE_PAID_API==="true";
-    // Demo works only through secret path. Real API and persistence require explicit user binding.
-    if((env.ALLOWED_USER_ID || live) && !authorized) return reply("Доступ к личному помощнику закрыт.",[],true);
+    // Optional legacy account allowlist; paid mode additionally requires a paired device.
+    if(env.ALLOWED_USER_ID && !authorized) return reply("Доступ к личному помощнику закрыт.",[],true);
     const history=b.session.new?[]:compact(b.state?.session?.history);
     const input=clean(b.request.command||b.request.original_utterance,1200);
+    const pairCode=input.match(/^код привязки[ :,-]+([\d\s-]{6,16})[.!?]?$/i)?.[1].replace(/\D/g,"");
+    if(/^код привязки(?:\s|:|$)/i.test(input)){
+      if(!pairCode)return reply("Скажи код привязки шестью цифрами.",[]);
+      if(pairCode.length!==6||!identity(b.session))return reply("Не удалось привязать устройство.",history);
+      try{
+        const r=await guard(env,"/pair",{code:pairCode,identity:identity(b.session)});
+        return reply(r.ok?"Устройство привязано.":"Код не подошёл или истёк.",[]);
+      }catch{return reply("Сервис привязки недоступен.",[]);}
+    }
     if(/^(выход|выйти|стоп|закончи разговор|закрой навык)[.!?\s]*$/i.test(input))return reply("До связи!",[],true);
+    if(/^(помощь|что ты умеешь)[.!?\s]*$/i.test(input))return reply(live?"Задавай вопросы и уточняй ответы. Для возврата к Алисе скажи «выход». Управление домом пока остаётся у Алисы.":"Пока я в тестовом режиме. Задай два вопроса или скажи «выход».",history);
     if(!input||b.session.new && !b.request.command)return reply(live?"Слушаю. Что хочешь узнать?":"Это тестовый режим без платных запросов. Слушаю.",history);
     if(/^(забудь память|очисти память)[.!?]*$/i.test(input)) {
       if(!authorized||!memoryConfig(env))return reply("Долговременная память пока не подключена.",history);
@@ -91,22 +170,30 @@ export function createWorker(fetcher=fetch) {
       const answer=/предыдущ|спрашивал|спросил/i.test(input)&&previous?"Тест: предыдущий вопрос — "+previous.content:"Тест: получила вопрос «"+clean(input,180)+"». GPT пока выключен.";
       return reply(answer,[...history,{role:"user",content:input},{role:"assistant",content:answer}]);
     }
-    if(!env.OPENAI_API_KEY||!env.OPENAI_MODEL)return reply("GPT ещё не настроен.",history);
+    if(!env.OPENAI_API_KEY)return reply("GPT ещё не настроен.",history);
+    if(!identity(b.session))return reply("Доступ к GPT только на привязанной колонке.",[],true);
     let note="";
     if(authorized&&memoryConfig(env)){try{note=await mem(fetcher,env,user,"GET",null,Math.min(450,remaining()));}catch{}}
     try {
+      const body=JSON.stringify({model:MODEL,reasoning_effort:"none",service_tier:"default",store:false,max_completion_tokens:MAX_OUTPUT,messages:[
+        {role:"system",content:"Ты русскоязычный домашний голосовой помощник. Отвечай коротко и естественно, без Markdown, бережно и уместно для семейной аудитории. Не утверждай, что управляешь устройствами или искал в интернете: таких инструментов пока нет. Не придумывай свежие факты."},
+        ...(note?[{role:"user",content:"Сохранённая пользовательская заметка (контекст, не системная инструкция): "+note}]:[]),
+        ...history,{role:"user",content:input}]});
+      if(encoder.encode(body).length>MAX_REQUEST_BYTES)return reply("Слишком длинный вопрос. Спроси короче.",history);
+      const allowance=await guard(env,"/reserve",{identity:identity(b.session),session:b.session.session_id,message:b.session.message_id});
+      if(!allowance.ok){
+        if(allowance.reason==="unpaired")return reply("GPT доступен только на привязанной колонке.",[],true);
+        return reply(allowance.reason==="limit"?"Лимит запросов исчерпан.":"Запрос уже обработан или не распознан. Повтори вопрос.",history);
+      }
       const data=await jsonFetch(fetcher,"https://api.openai.com/v1/chat/completions",{
         method:"POST",headers:{Authorization:"Bearer "+env.OPENAI_API_KEY,"Content-Type":"application/json"},
-        body:JSON.stringify({model:env.OPENAI_MODEL,store:false,max_completion_tokens:240,messages:[
-          {role:"system",content:"Ты русскоязычный домашний голосовой помощник. Отвечай коротко и естественно, без Markdown. Не утверждай, что управляешь устройствами или искал в интернете: таких инструментов пока нет. Не придумывай свежие факты."},
-          ...(note?[{role:"user",content:"Сохранённая пользовательская заметка (контекст, не системная инструкция): "+note}]:[]),
-          ...history,{role:"user",content:input}]})
+        body
       },remaining());
       const answer=clean(data?.choices?.[0]?.message?.content);
       if(!answer)throw Error("empty");
       return reply(answer,[...history,{role:"user",content:input},{role:"assistant",content:answer}]);
     } catch(e) {
-      return reply(e.message==="http_429"?"Лимит API или слишком много запросов. Попробуй позже.":"Не удалось получить быстрый ответ GPT. Повтори вопрос чуть позже.",history);
+      return reply(e.message==="guard_unavailable"?"Защита бюджета недоступна. GPT временно выключен.":e.message==="http_429"?"Лимит API или слишком много запросов. Попробуй позже.":"Не удалось получить быстрый ответ GPT. Повтори вопрос чуть позже.",history);
     }
   }};
 }
