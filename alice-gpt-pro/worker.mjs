@@ -160,10 +160,10 @@ async function homeRead(fetcher,env,target,ms){
   return name+": "+(result.length?result.slice(0,5).join(", "):"Яндекс не сообщает доступные показания")+". По данным умного дома.";
 }
 async function wikiRead(fetcher,target,ms){
-  const q=new URLSearchParams({action:"query",format:"json",formatversion:"2",generator:"search",gsrsearch:clean(target,140),gsrnamespace:"0",gsrlimit:"1",prop:"extracts",exintro:"1",explaintext:"1",exchars:"550"});
+  const q=new URLSearchParams({action:"query",format:"json",formatversion:"2",generator:"search",gsrsearch:clean(target,140),gsrnamespace:"0",gsrlimit:"1",prop:"extracts",exintro:"1",explaintext:"1",exchars:"330"});
   const data=await jsonFetch(fetcher,"https://ru.wikipedia.org/w/api.php?"+q,{method:"GET",headers:{"User-Agent":"PersonalVoiceAssistant/1.0 (personal voice lookup; contact: https://github.com/krepyah-ops/alice-gemini-serper-template)",Accept:"application/json"}},ms);
   const found=data?.query?.pages?.[0];
-  return typeof found?.extract==="string" && found.extract.trim()?"По данным Википедии, статья «"+clean(found.title,100)+"». "+clean(found.extract,550):"В Википедии не нашла подходящую статью.";
+  return typeof found?.extract==="string" && found.extract.trim()?"По данным Википедии, статья «"+clean(found.title,100)+"». "+clean(found.extract,330):"В Википедии не нашла подходящую статью.";
 }
 async function weatherRead(fetcher,city,ms){
   const started=Date.now(), left=()=>ms-(Date.now()-started);
@@ -176,7 +176,7 @@ async function weatherRead(fetcher,city,ms){
   const r=matches[0],q=new URLSearchParams({latitude:String(r.latitude),longitude:String(r.longitude),current:"temperature_2m,apparent_temperature",timezone:"auto"});
   const w=await jsonFetch(fetcher,"https://api.open-meteo.com/v1/forecast?"+q,{method:"GET"},left());
   if(!Number.isFinite(w.current?.temperature_2m)||!Number.isFinite(w.current?.apparent_temperature))throw Error("invalid_response");
-  return clean(r.name,80)+": сейчас примерно "+Math.round(w.current.temperature_2m)+" градусов, ощущается как "+Math.round(w.current.apparent_temperature)+". По данным Open-Meteo.";
+  return "По данным Open-Meteo: "+clean(r.name,80)+", сейчас "+Math.round(w.current.temperature_2m)+" градусов, ощущается как "+Math.round(w.current.apparent_temperature)+".";
 }
 async function guard(env,path,data) {
   if(!env.VOICE_BUDGET)throw Error("guard_unavailable");
@@ -218,7 +218,8 @@ export function createWorker(fetcher=fetch) {
     // Optional legacy account allowlist; paid mode additionally requires a paired device.
     if(env.ALLOWED_USER_ID && !authorized) return reply("Доступ к личному помощнику закрыт.",[],true);
     const history=b.session.new?[]:compact(b.state?.session?.history);
-    const input=clean(b.request.command||b.request.original_utterance,1200);
+    const rawInput=clean(b.request.command||b.request.original_utterance,1200);
+    const input=rawInput.replace(/^маяк[ ,:]+/i,"");
     const pairCode=input.match(/^код привязки[ :,-]+([\d\s-]{6,16})[.!?]?$/i)?.[1].replace(/\D/g,"");
     if(/^код привязки(?:\s|:|$)/i.test(input)){
       if(!pairCode)return reply("Скажи код привязки шестью цифрами.",[]);
@@ -229,6 +230,13 @@ export function createWorker(fetcher=fetch) {
       }catch{return reply("Сервис привязки недоступен.",[]);}
     }
     const speaker=identity(b.session);
+    if(live&&/^маяк[ ,:]+проверка[.!?]*$/i.test(rawInput)){
+      if(!speaker)return reply("Маяк: доступ только на привязанной колонке.",[],true);
+      try{
+        const r=await guard(env,"/memory",{identity:speaker,action:"get"});
+        return reply(r.ok?"Маяк на связи. Домашний помощник работает. "+(free?"Бесплатный режим.":"Режим GPT."):"Маяк: колонка не привязана.",history,!r.ok);
+      }catch{return reply("Маяк: защита временно недоступна.",history);}
+    }
     const memoryCommand=/^(забудь память|очисти память|что ты (?:запомнила|запомнил|помнишь)|запомни(?:[:, ]+.+))[.!?]*$/i.test(input);
     if(live&&memoryCommand){
       if(!speaker)return reply("Память доступна только на привязанной колонке.",[],true);
@@ -250,13 +258,13 @@ export function createWorker(fetcher=fetch) {
       try{
         const a=await guard(env,"/reserve",{identity:speaker,session:b.session.session_id,message:b.session.message_id,provider:"cloudflare-free"});
         if(!a.ok)return reply(a.reason==="unpaired"?"Доступ только на привязанной колонке.":a.reason==="limit"?"Лимит запросов исчерпан.":"Запрос уже обработан.",[],a.reason==="unpaired");
-        const answer=homeMatch?await homeRead(fetcher,env,homeMatch[1],remaining()):wikiMatch?await wikiRead(fetcher,wikiMatch[1],remaining()):await weatherRead(fetcher,weatherMatch[1],remaining());
+        const answer=homeMatch?await homeRead(fetcher,env,homeMatch[1],remaining()):wikiMatch?await wikiRead(fetcher,wikiMatch[1].replace(/^(?:информацию|статью)\s+(?:о|об|про)\s+/i,""),remaining()):await weatherRead(fetcher,weatherMatch[1],remaining());
         return reply(answer,[...history,{role:"user",content:input},{role:"assistant",content:answer}]);
       }catch{return reply("Источник временно недоступен. Попробуй позже.",history);}
     }
     if(/^(выход|выйти|стоп|закончи разговор|закрой навык)[.!?\s]*$/i.test(input))return reply("До связи!",[],true);
     if(/^(помощь|что ты умеешь)[.!?\s]*$/i.test(input))return reply(live?"Задавай вопросы, попроси запомнить заметку, найти статью в Википедии или проверить состояние устройства по имени. Для обычного управления домом скажи «выход».":"Пока я в тестовом режиме. Задай два вопроса или скажи «выход».",history);
-    if(!input||b.session.new && !b.request.command)return reply(live?"Слушаю. Что хочешь узнать?":"Это тестовый режим без платных запросов. Слушаю.",history);
+    if(!input||b.session.new && !b.request.command)return reply(live?"Домашний помощник на связи. Что хочешь узнать?":"Это тестовый режим без платных запросов. Слушаю.",history);
     if(/^(забудь память|очисти память)[.!?]*$/i.test(input)) {
       if(!authorized||!memoryConfig(env))return reply("Долговременная память пока не подключена.",history);
       try{await mem(fetcher,env,user,"DELETE",null,Math.min(1000,remaining()));return reply("Сохранившуюся заметку и контекст разговора очистила.");}catch{return reply("Не удалось очистить память.",history);}
