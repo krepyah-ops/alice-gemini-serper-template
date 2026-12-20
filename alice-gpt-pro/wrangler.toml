@@ -5,6 +5,7 @@ keep_vars = true
 
 [vars]
 ENABLE_PAID_API = "false"
+ENABLE_CLOUDFLARE_AI = "true"
 ENABLE_YANDEX_READ = "true"
 
 [[durable_objects.bindings]]
@@ -14,3 +15,6 @@ class_name = "VoiceBudget"
 [exports.VoiceBudget]
 type = "durable-object"
 storage = "sqlite"
+
+[ai]
+binding = "AI"
