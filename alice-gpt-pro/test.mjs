@@ -123,3 +123,27 @@ test("persistent 50/day, 1000/month cap, including timeouts; no reset when pairi
  const state=g.map.get("guard");state.dayCount=0;state.monthCount=1000;state.seen=[];g.map.set("guard",state);
  const r=await(await w.fetch(request("вопрос"),e)).json();assert.match(r.response.text,/Лимит запросов исчерпан/);assert.equal(calls,50);
 });
+
+test("free Gemma binding uses only paired identity, no OpenAI, no dollar reservations",async()=>{
+ const g=mockGuard(),e=await paidEnv(g);
+ let calls=0;
+ const free={...e,ENABLE_CLOUDFLARE_AI:"true",AI:{async run(model,body){
+   calls++;assert.equal(model,"@cf/google/gemma-4-26b-a4b-it");assert.equal(body.max_completion_tokens,128);assert.equal(body.chat_template_kwargs.enable_thinking,false);assert.equal(body.store,false);
+   assert.ok(body.messages.some(m=>m.content==="предыдущая реплика"));
+   return {choices:[{message:{content:"Бесплатный ответ"}}]};
+ }}};
+ const r=await(await worker.fetch(request("вопрос",{history:[{role:"user",content:"предыдущая реплика"}]}),free)).json();assert.equal(r.response.text,"Бесплатный ответ");
+ const other=await(await worker.fetch(request("вопрос",{},user,"/alice/"+secret,false,"max"),free)).json();assert.match(other.response.text,/привязанной/);
+ assert.equal(calls,1);
+ const status=await(await g.call("/status")).json();assert.equal(status.day_count,1);assert.equal(status.reserved_usd,0);
+});
+test("free provider fails closed without AI binding or quota, retains shared daily cap",async()=>{
+ const g=mockGuard(),e=await paidEnv(g);
+ const free={...e,ENABLE_CLOUDFLARE_AI:"true",ENABLE_PAID_API:"false"};
+ assert.match((await(await worker.fetch(request("вопрос"),free)).json()).response.text,/не настроена/);
+ let calls=0;free.AI={async run(){calls++;throw Error("quota");}};
+ let r=await(await worker.fetch(request("вопрос"),free)).json();assert.match(r.response.text,/Бесплатная нейросеть/);
+ for(let i=0;i<50;i++)await worker.fetch(request("вопрос"),free);
+ assert.equal(calls,50);
+ const status=await(await g.call("/status")).json();assert.equal(status.day_count,50);assert.equal(status.reserved_usd,0);
+});
