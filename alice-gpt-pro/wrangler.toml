@@ -6,3 +6,11 @@ keep_vars = true
 [vars]
 ENABLE_PAID_API = "false"
 ENABLE_YANDEX_READ = "true"
+
+[[durable_objects.bindings]]
+name = "VOICE_BUDGET"
+class_name = "VoiceBudget"
+
+[exports.VoiceBudget]
+type = "durable-object"
+storage = "sqlite"
