@@ -114,3 +114,6 @@ GET /admin/inventory с заголовком Authorization: Bearer <ADMIN_TOKEN>
 Проверка статуса /health не раскрывает список.
 Код не реализует действия и сценарии: доступны только GET к Яндексу.
 Документация: https://yandex.ru/dev/dialogs/smart-home/doc/ru/concepts/platform-protocol
+
+### First Cloudflare build
+Worker: `alice-gpt-pro`. Production branch: `alice-gpt-pro`. Build path: `/alice-gpt-pro`. No build command; deploy with `npx wrangler deploy`. Disable preview builds. Paid GPT and Yandex inventory stay disabled until manually configured.
