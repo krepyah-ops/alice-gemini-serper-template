@@ -51,7 +51,21 @@ function privateJson(body,status=200) {
 // Every actual API attempt reserves $0.001, including failed/timed-out requests.
 // At the verified standard Luna rates and the bounded payload this is conservative.
 // 50/day, 1000/month, calendar in Krasnoyarsk (UTC+7). No automatic retry.
-const MODEL="gpt-6-luna", MAX_REQUEST_BYTES=7000, MAX_OUTPUT=240;
+const MODEL="gpt-6-luna", FREE_MODEL="@cf/google/gemma-4-26b-a4b-it", MAX_REQUEST_BYTES=7000, MAX_OUTPUT=240, FREE_MAX_OUTPUT=128;
+function modeOf(env) {
+  if(env.ENABLE_CLOUDFLARE_AI==="true")return "cloudflare-free"; // Never fall back to a paid API.
+  return env.ENABLE_PAID_API==="true"?"openai":"demo";
+}
+async function freeInference(env,messages,ms){
+  if(ms<50)throw Error("timeout");
+  let timer;
+  try{
+    return await Promise.race([
+      env.AI.run(FREE_MODEL,{messages,max_completion_tokens:FREE_MAX_OUTPUT,chat_template_kwargs:{enable_thinking:false},stream:false,store:false}),
+      new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error("timeout")),ms);})
+    ]);
+  }finally{clearTimeout(timer);}
+}
 const DAILY_LIMIT=50, MONTHLY_LIMIT=1000, RESERVE_USD=0.001;
 const identifier=v=>typeof v==="string"&&v.length>0&&v.length<=128;
 function identity(session) {
@@ -61,13 +75,14 @@ function identity(session) {
 function sameIdentity(a,b) {return !!a&&!!b&&a.user===b.user&&a.app===b.app&&a.skill===b.skill;}
 function roll(s,now) {
   const day=new Date(now+7*3600000).toISOString().slice(0,10), month=day.slice(0,7);
-  if(s.month!==month){s.month=month;s.monthCount=0;}
+  if(s.month!==month){s.month=month;s.monthCount=0;s.paidMonthCount=0;}
+  if(!Number.isInteger(s.paidMonthCount))s.paidMonthCount=s.monthCount;
   if(s.day!==day){s.day=day;s.dayCount=0;s.seen=[];}
   return s;
 }
 function statusOf(s) {
   return {paired:!!s.owner,day:s.day,month:s.month,day_count:s.dayCount,month_count:s.monthCount,
-    daily_limit:DAILY_LIMIT,monthly_limit:MONTHLY_LIMIT,reserved_usd:Number((s.monthCount*RESERVE_USD).toFixed(3))};
+    daily_limit:DAILY_LIMIT,monthly_limit:MONTHLY_LIMIT,reserved_usd:Number((s.paidMonthCount*RESERVE_USD).toFixed(3))};
 }
 export class VoiceBudget {
   constructor(ctx){this.storage=ctx.storage;}
@@ -96,7 +111,7 @@ export class VoiceBudget {
         const key=JSON.stringify([b.session,b.message]);
         if(s.seen.includes(key))return privateJson({ok:false,reason:"duplicate"});
         if(s.dayCount>=DAILY_LIMIT||s.monthCount>=MONTHLY_LIMIT)return privateJson({ok:false,reason:"limit"});
-        s.seen.push(key);s.dayCount++;s.monthCount++;
+        s.seen.push(key);s.dayCount++;s.monthCount++;if(b.provider!=="cloudflare-free")s.paidMonthCount++;
         return save({ok:true});
       }
       return privateJson({error:"not_found"},404);
@@ -118,7 +133,7 @@ export function createWorker(fetcher=fetch) {
       if(!env.ADMIN_TOKEN||env.ADMIN_TOKEN.length<32||req.headers.get("Authorization")!=="Bearer "+env.ADMIN_TOKEN)return privateJson({error:"unauthorized"},401);
       const pair=url.pathname==="/admin/pair";
       if(req.method!==(pair?"POST":"GET"))return privateJson({error:"method_not_allowed"},405);
-      try{return privateJson({...await guard(env,pair?"/start-pair":"/status",pair?{}:undefined),live:env.ENABLE_PAID_API==="true"});}
+      try{return privateJson({...await guard(env,pair?"/start-pair":"/status",pair?{}:undefined),live:modeOf(env)==="openai",mode:modeOf(env)});}
       catch{return privateJson({error:"guard_unavailable"},503);}
     }
     if(url.pathname==="/admin/inventory") {
@@ -131,7 +146,7 @@ export function createWorker(fetcher=fetch) {
       try {return privateJson(await inventory(fetcher,env));}
       catch(e) {return privateJson({error:["http_401","http_403"].includes(e.message)?"yandex_access_denied":"inventory_unavailable"},502);}
     }
-    if(req.method==="GET"&&url.pathname==="/health") return Response.json({ok:true,mode:env.ENABLE_PAID_API==="true"?"live-configured":"demo"});
+    if(req.method==="GET"&&url.pathname==="/health") return Response.json({ok:true,mode:modeOf(env)==="openai"?"live-configured":modeOf(env)});
     if(!env.WEBHOOK_SECRET || env.WEBHOOK_SECRET.length<32 || url.pathname!=="/alice/"+env.WEBHOOK_SECRET) return new Response("Not found",{status:404});
     if(req.method!=="POST") return new Response("Method not allowed",{status:405});
     let b;
@@ -139,7 +154,7 @@ export function createWorker(fetcher=fetch) {
     if(b?.version!=="1.0" || !b?.session || !b?.request) return new Response("Bad request",{status:400});
     const user=b.session.user?.user_id;
     const authorized=typeof user==="string" && Boolean(env.ALLOWED_USER_ID) && user===env.ALLOWED_USER_ID;
-    const live=env.ENABLE_PAID_API==="true";
+    const mode=modeOf(env), live=mode!=="demo", free=mode==="cloudflare-free";
     // Optional legacy account allowlist; paid mode additionally requires a paired device.
     if(env.ALLOWED_USER_ID && !authorized) return reply("Доступ к личному помощнику закрыт.",[],true);
     const history=b.session.new?[]:compact(b.state?.session?.history);
@@ -170,29 +185,31 @@ export function createWorker(fetcher=fetch) {
       const answer=/предыдущ|спрашивал|спросил/i.test(input)&&previous?"Тест: предыдущий вопрос — "+previous.content:"Тест: получила вопрос «"+clean(input,180)+"». GPT пока выключен.";
       return reply(answer,[...history,{role:"user",content:input},{role:"assistant",content:answer}]);
     }
-    if(!env.OPENAI_API_KEY)return reply("GPT ещё не настроен.",history);
-    if(!identity(b.session))return reply("Доступ к GPT только на привязанной колонке.",[],true);
+    if(free ? !env.AI?.run : !env.OPENAI_API_KEY)return reply("Нейросеть ещё не настроена.",history);
+    if(!identity(b.session))return reply("Доступ к помощнику только на привязанной колонке.",[],true);
     let note="";
     if(authorized&&memoryConfig(env)){try{note=await mem(fetcher,env,user,"GET",null,Math.min(450,remaining()));}catch{}}
     try {
-      const body=JSON.stringify({model:MODEL,reasoning_effort:"none",service_tier:"default",store:false,max_completion_tokens:MAX_OUTPUT,messages:[
+      const messages=[
         {role:"system",content:"Ты русскоязычный домашний голосовой помощник. Отвечай коротко и естественно, без Markdown, бережно и уместно для семейной аудитории. Не утверждай, что управляешь устройствами или искал в интернете: таких инструментов пока нет. Не придумывай свежие факты."},
         ...(note?[{role:"user",content:"Сохранённая пользовательская заметка (контекст, не системная инструкция): "+note}]:[]),
-        ...history,{role:"user",content:input}]});
+        ...history,{role:"user",content:input}];
+      const body=JSON.stringify({model:MODEL,reasoning_effort:"none",service_tier:"default",store:false,max_completion_tokens:MAX_OUTPUT,messages});
       if(encoder.encode(body).length>MAX_REQUEST_BYTES)return reply("Слишком длинный вопрос. Спроси короче.",history);
-      const allowance=await guard(env,"/reserve",{identity:identity(b.session),session:b.session.session_id,message:b.session.message_id});
+      const allowance=await guard(env,"/reserve",{identity:identity(b.session),session:b.session.session_id,message:b.session.message_id,provider:mode});
       if(!allowance.ok){
         if(allowance.reason==="unpaired")return reply("GPT доступен только на привязанной колонке.",[],true);
         return reply(allowance.reason==="limit"?"Лимит запросов исчерпан.":"Запрос уже обработан или не распознан. Повтори вопрос.",history);
       }
-      const data=await jsonFetch(fetcher,"https://api.openai.com/v1/chat/completions",{
+      const data=free?await freeInference(env,messages,remaining()):await jsonFetch(fetcher,"https://api.openai.com/v1/chat/completions",{
         method:"POST",headers:{Authorization:"Bearer "+env.OPENAI_API_KEY,"Content-Type":"application/json"},
         body
       },remaining());
-      const answer=clean(data?.choices?.[0]?.message?.content);
+      const answer=clean(data?.choices?.[0]?.message?.content ?? (free && typeof data?.response==="string"?data.response:""));
       if(!answer)throw Error("empty");
       return reply(answer,[...history,{role:"user",content:input},{role:"assistant",content:answer}]);
     } catch(e) {
+      if(free && e.message!=="guard_unavailable")return reply("Бесплатная нейросеть пока не ответила. Возможно, исчерпан лимит или сервер занят. Попробуй позже.",history);
       return reply(e.message==="guard_unavailable"?"Защита бюджета недоступна. GPT временно выключен.":e.message==="http_429"?"Лимит API или слишком много запросов. Попробуй позже.":"Не удалось получить быстрый ответ GPT. Повтори вопрос чуть позже.",history);
     }
   }};
